@@ -7318,13 +7318,75 @@ function AutoFarm.vehicleReady(mover)
     local screen = hud()
     return screen ~= nil and screen.Enabled ~= false and button("AlertButton") ~= nil and button("BrakeButton") ~= nil
 end
+function AutoFarm.spawnPageVisible(name)
+    local main = playerGui:FindFirstChild("MainGui")
+    local menu = main and main:FindFirstChild("Menu")
+    local page = menu and menu:FindFirstChild(name)
+    return main ~= nil and main.Enabled ~= false and menu ~= nil and menu.Visible == true
+        and page ~= nil and page.Visible == true
+end
+function AutoFarm.prepareSpawnPage(gui, client, shop, choice, epoch)
+    if AutoFarm.spawnMenuChoice == choice and AutoFarm.spawnPageVisible("TrainSpawn") then return true end
+    if os.clock() < (AutoFarm.menuRetryAt or 0) then return false end
+    local function canNavigate()
+        return state.alive and AutoFarm.enabled and AutoFarm.epoch == epoch and not client.GetBusy()
+            and not AutoFarm.queued() and AutoFarm.modalReady()
+    end
+    if not canNavigate() then return false end
+    AutoFarm.menuRetryAt = os.clock() + 1
+    if not AutoFarm.spawnPageVisible("TrainSelection") then
+        setStatus("Auto Farm - opening train selection")
+        gui.DisplayTrainSelection()
+        setthreadidentity(8)
+        return false -- Wait for SCR to finish the native page transition.
+    end
+    local opIndex, trainIndex, routeIndex, train, route
+    for i, entry in ipairs(shop.GetOperators()) do
+        if entry.slug == choice.operator.slug then opIndex = i; break end
+    end
+    for i, entry in ipairs(shop.GetTrains()[choice.operator.slug] or {}) do
+        if entry.slug == choice.train.slug then trainIndex, train = i, entry; break end
+    end
+    for i, entry in ipairs(shop.GetRoutes()[choice.operator.slug] or {}) do
+        if entry.routeCode == choice.route.routeCode then routeIndex, route = i, entry; break end
+    end
+    -- The native Drive action can offer purchases for locked choices. Only use it
+    -- with a fresh, unlocked, compatible catalog selection and an eligible depot.
+    if not opIndex or not trainIndex or not routeIndex or not train.isUnlocked or train.isComingSoon
+        or not AutoFarm.routeAllowed(route, train) or not AutoFarm.depot(train, route) then
+        AutoFarm.catalogDirty = true
+        return false
+    end
+    setStatus("Auto Farm - opening depot selection")
+    gui.UpdateTrainLine(nil, nil, string.format("%03d", opIndex))
+    setthreadidentity(8)
+    if not canNavigate() then return false end
+    gui.UpdateSelectedTrain(nil, nil, string.format("%03d", trainIndex))
+    setthreadidentity(8)
+    if not canNavigate() then return false end
+    gui.UpdateTrainRoute(nil, nil, string.format("%03d", routeIndex))
+    setthreadidentity(8)
+    if not canNavigate() then return false end
+    gui.DisplayTrainSpawn()
+    setthreadidentity(8)
+    if state.alive and AutoFarm.enabled and AutoFarm.epoch == epoch then AutoFarm.spawnMenuChoice = choice end
+    return false -- Confirm visible TrainSpawn on the next update before submitting.
+end
 function AutoFarm.work(epoch)
     if not state.alive or AutoFarm.epoch ~= epoch then return end
     if not AutoFarm.modalReady() then return end
     if AutoFarm.startupPending or (AutoFarm.startupSelection and os.clock() < (AutoFarm.startupRetryAt or 0)) then return end
     if AutoFarm.ready and not AutoFarm.catalogDirty and not AutoFarm.enabled then return end
     local gui, spawn, client, shop = AutoFarm.native()
-    if client.GetBusy() then return end
+    if client.GetBusy() then
+        -- SCR deliberately stays busy while its native spawn queue is active.
+        -- Keep observing that queue without attempting any menu or spawn action.
+        if AutoFarm.enabled and AutoFarm.queued() then
+            AutoFarm.loading = {epoch = epoch, phase = "queued", lastProgress = os.clock()}
+            setStatus("Auto Farm - waiting in spawn queue")
+        end
+        return
+    end
     if not AutoFarm.ready or AutoFarm.catalogDirty then
         shop.RefreshTrains()
         if not state.alive or AutoFarm.epoch ~= epoch or not AutoFarm.modalReady() then return end
@@ -7374,12 +7436,19 @@ function AutoFarm.work(epoch)
     end
     if not state.alive or not AutoFarm.enabled or AutoFarm.epoch ~= epoch or not AutoFarm.modalReady() then return end
     if client.GetBusy() or loadedMover() or AutoFarm.ownsTrain() or AutoFarm.queued() then return end
+    if not AutoFarm.prepareSpawnPage(gui, client, shop, choice, epoch) then return end
     AutoFarm.loading = {epoch = epoch, phase = "requested", started = now, lastProgress = now}
     AutoFarm.retryAt = now + 10
     setStatus("Auto Farm - spawning " .. choice.train.name .. " / " .. choice.route.routeCode)
-    spawn.RequestTrainSpawn(choice.operator, choice.train, choice.route, depot.slug, depot.name, depot.legDirection)
+    local result = spawn.RequestTrainSpawn(choice.operator, choice.train, choice.route, depot.slug, depot.name, depot.legDirection)
     setthreadidentity(8)
-    if not state.alive or not AutoFarm.enabled or AutoFarm.epoch ~= epoch then AutoFarm.cancelQueue() end
+    if not state.alive or not AutoFarm.enabled or AutoFarm.epoch ~= epoch then AutoFarm.cancelQueue(); return end
+    if result == false then
+        -- Native cooldown/busy rejection: nothing was sent to the server.
+        AutoFarm.loading = nil
+        AutoFarm.retryAt = os.clock() + 5
+        setStatus("Auto Farm - SCR declined spawn request; waiting to retry")
+    end
 end
 function AutoFarm.update(dt)
     AutoFarm.elapsed += dt
