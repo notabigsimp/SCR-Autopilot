@@ -7234,6 +7234,26 @@ function AutoFarm.depot(train, route)
     return eligible[1]
 end
 function AutoFarm.queued()
+    local ok, nativeQueued = pcall(function()
+        local spawn = AutoFarm.spawnModule
+        if not spawn then
+            local _, module = AutoFarm.native()
+            spawn = module
+            AutoFarm.spawnModule = module
+        end
+        -- SCR v3774's CancelTrainSpawn captures its queue flag and three
+        -- module/controller tables. Read the live flag without changing it.
+        local values = debug.getupvalues(spawn.CancelTrainSpawn)
+        local flag, flags, tables, other = nil, 0, 0, 0
+        for _, value in pairs(values) do
+            if type(value) == "boolean" then flag = value; flags += 1
+            elseif type(value) == "table" then tables += 1
+            else other += 1 end
+        end
+        if flags == 1 and tables == 3 and other == 0 then return flag end
+        return nil -- Unknown native layout; keep the conservative UI check.
+    end)
+    if ok and type(nativeQueued) == "boolean" then return nativeQueued end
     local queue = path(playerGui, { "MainGui", "Menu", "TrainSpawn", "SpawnQueue" })
     return queue and queue.Visible == true
 end
